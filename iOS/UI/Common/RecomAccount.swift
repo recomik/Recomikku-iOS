@@ -155,7 +155,8 @@ extension RecomAccount {
             let history = CoreDataManager.shared.getHistoryForManga(sourceId: sourceId, mangaId: mangaId, context: context)
             var states: [Double: (finished: Bool, page: Int)] = [:]
             for entry in history {
-                guard let number = entry.chapter?.chapter?.doubleValue, number >= 0 else { continue }
+                guard let raw = entry.chapter?.chapter?.doubleValue, raw >= 0 else { continue }
+                let number = RecomMerge.number(raw)
                 let finished = entry.completed || states[number]?.finished == true
                 let page = max(Int(entry.progress), states[number]?.page ?? 0)
                 if finished || page > 0 { states[number] = (finished, page) }
@@ -166,7 +167,8 @@ extension RecomAccount {
             request.predicate = NSPredicate(format: "sourceId == %@ AND mangaId == %@", sourceId, mangaId)
             let last = ((try? context.fetch(request)) ?? [])
                 .compactMap { ($0 as? ChapterObject)?.chapter?.doubleValue }
-                .max() ?? latest
+                .max()
+                .map(RecomMerge.number) ?? latest
             return [
                 "title": manga.title,
                 "chapter": Int(latest),
@@ -387,6 +389,7 @@ extension RecomAccount {
         for (sourceId, mangaId) in ids {
             await sync(sourceId: sourceId, mangaId: mangaId)
         }
+        await RecomDownload.shared.run(force: true)
     }
 }
 
@@ -490,5 +493,142 @@ extension RecomAccount {
             }
         }
         progress("Added \(added) titles")
+    }
+}
+
+// MARK: - Progress from other devices
+
+/// The merge rules, the same as Android's: progress only moves forward.
+enum RecomMerge {
+    /// Chapter numbers are stored as floats here, so 10.1 would otherwise not equal 10.1 from another device.
+    static func number(_ value: Double) -> Double { (value * 1000).rounded() / 1000 }
+
+    static func key(_ title: String) -> String { title.lowercased().filter { $0.isLetter || $0.isNumber } }
+
+    /// What a chapter's history should become, or nil to leave it alone. `seen` means a finished state
+    /// was already taken from the cloud once, so removing it here is not undone by the next download.
+    static func apply(
+        finished: Bool,
+        page: Int,
+        completed: Bool,
+        progress: Int,
+        seen: Bool
+    ) -> (completed: Bool, progress: Int)? {
+        if finished {
+            return completed || seen ? nil : (true, progress)
+        }
+        return !completed && page > 0 && page > progress ? (false, page) : nil
+    }
+}
+
+private struct RecomProgressPage: Decodable {
+    struct Item: Decodable {
+        let title: String
+        let number: Double
+        let finished: Bool
+        let page: Int
+    }
+    let items: [Item]
+    let next: Int?
+}
+
+/// Downloads at most every five minutes, unless the reader asks for it.
+actor RecomDownload {
+    static let shared = RecomDownload()
+    private var last = Date.distantPast
+    private var running = false
+
+    func run(force: Bool = false) async {
+        guard !running, force || Date().timeIntervalSince(last) > 300 else { return }
+        running = true
+        defer { running = false }
+        if await RecomAccount.download() { last = Date() }
+    }
+}
+
+extension RecomAccount {
+    private static var userId: String? {
+        guard
+            let data = session,
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        return (json["user"] as? [String: Any])?["id"] as? String
+    }
+
+    /// Applies progress from other devices to library titles with a matching name. False when it failed.
+    static func download() async -> Bool {
+        guard let cookie = await cookie(), let userId else { return false }
+        var states: [String: [RecomProgressPage.Item]] = [:]
+        var offset: Int? = 0
+        while let current = offset {
+            var request = URLRequest(url: URL(string: "https://getrecom.vercel.app/api/sync?offset=\(current)")!)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            guard
+                let (data, response) = try? await URLSession.shared.data(for: request),
+                (response as? HTTPURLResponse)?.statusCode == 200,
+                let page = try? JSONDecoder().decode(RecomProgressPage.self, from: data)
+            else { return false }
+            for item in page.items { states[RecomMerge.key(item.title), default: []].append(item) }
+            offset = page.next
+        }
+
+        let seenKey = "Recom.seen.\(userId)"
+        let before = Set(UserDefaults.standard.stringArray(forKey: seenKey) ?? [])
+        let remote = states
+        let result: (seen: Set<String>, changed: Bool)? = await CoreDataManager.shared.container
+            .performBackgroundTask { context in
+                var seen = before
+                var changed = false
+                for item in CoreDataManager.shared.getLibraryManga(context: context) {
+                    guard
+                        let manga = item.manga,
+                        let titleStates = remote[RecomMerge.key(manga.toNewManga().title)]
+                    else { continue }
+                    let byNumber = Dictionary(titleStates.map { (RecomMerge.number($0.number), $0) }) { $1 }
+                    let chapters = CoreDataManager.shared.getChapters(
+                        sourceId: manga.sourceId, mangaId: manga.id, context: context
+                    )
+                    for chapter in chapters {
+                        guard
+                            let number = chapter.chapter?.doubleValue,
+                            let state = byNumber[RecomMerge.number(number)]
+                        else { continue }
+                        let key = "\(manga.sourceId)\n\(manga.id)\n\(chapter.id)"
+                        let old = CoreDataManager.shared.getHistory(
+                            sourceId: manga.sourceId, mangaId: manga.id, chapterId: chapter.id, context: context
+                        )
+                        let next = RecomMerge.apply(
+                            finished: state.finished,
+                            page: state.page,
+                            completed: old?.completed ?? false,
+                            progress: old.map { Int($0.progress) } ?? -1,
+                            seen: seen.contains(key)
+                        )
+                        if state.finished { seen.insert(key) }
+                        guard let next else { continue }
+                        let history = CoreDataManager.shared.getOrCreateHistory(
+                            sourceId: manga.sourceId, mangaId: manga.id, chapterId: chapter.id, context: context
+                        )
+                        history.completed = next.completed
+                        history.progress = Int16(clamping: next.progress)
+                        history.dateRead = Date()
+                        changed = true
+                    }
+                }
+                do {
+                    if changed { try context.save() }
+                } catch {
+                    LogManager.logger.error("RecomAccount.download: \(error)")
+                    return nil
+                }
+                return (seen, changed)
+            }
+        guard let result else { return false }
+        UserDefaults.standard.set(Array(result.seen), forKey: seenKey)
+        if result.changed {
+            await MainActor.run { NotificationCenter.default.post(name: .updateHistory, object: nil) }
+        }
+        return true
     }
 }

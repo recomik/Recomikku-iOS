@@ -29,5 +29,6 @@ AniList web sign-in, full taste onboarding, cloud-to-app library import, four ta
 
 ## Recom account sync (2026-12-30)
 - The server stores per-chapter progress: `POST /api/sync` uploads, `GET /api/sync?offset=N` downloads.
-- iOS uploads only. It does not download yet, and failed uploads are dropped.
+- iOS also downloads (when the app becomes active, at most every five minutes, and after "Sync library to Recom").
+- It matches library titles by name only, since iOS sends and reads no AniList ids. Failed uploads are still dropped.
 - **Nothing in the iOS sync has been tested on an iPhone or iPad. The owner has no iOS device.**
