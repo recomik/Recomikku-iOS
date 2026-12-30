@@ -1,6 +1,6 @@
 # Handoff: Recomikku for iOS
 
-PR #2, branch `recom-for-you`. Android reference: irulune/recomikku, `app/src/main/java/eu/kanade/tachiyomi/ui/foryou/`.
+PR #2, branch `recom-for-you`. Android reference: recomik/recomikku, `app/src/main/java/eu/kanade/tachiyomi/ui/foryou/`.
 
 ## Owner’s prompts, in order
 1. “Create an IOS version of recomikkon (my repo). use swiftui and uh for the sources ask me questions”
@@ -26,3 +26,8 @@ AniList web sign-in, full taste onboarding, cloud-to-app library import, four ta
 ## Prompts for the next session
 - “Check the build on PR #2 and fix every compile and lint error. Commit each fix.”
 - “Port the missing features in handoff.md from the Android code, one commit each.”
+
+## Recom account sync (2026-12-30)
+- The server stores per-chapter progress: `POST /api/sync` uploads, `GET /api/sync?offset=N` downloads.
+- iOS uploads only. It does not download yet, and failed uploads are dropped.
+- **Nothing in the iOS sync has been tested on an iPhone or iPad. The owner has no iOS device.**
