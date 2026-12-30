@@ -75,6 +75,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         contentHideView.removeFromSuperview()
+        Task {
+            await RecomDownload.shared.run()
+        }
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
